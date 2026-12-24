@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
 <meta name="robots" content="noindex">
+<link rel="preconnect" href="https://script.google.com" crossorigin>
+<link rel="preconnect" href="https://script.googleusercontent.com" crossorigin>
 <title>シフト入力</title>
 <meta name="referrer" content="no-referrer">
 <style>
@@ -509,11 +511,13 @@ function busy(on) { document.getElementById('loading').style.display = on ? 'gri
 function fail(e) { busy(false); toast((e && e.message) || String(e)); }
 function call(fn, args, done) {
   busy(true);
+  if (fn !== 'apiLoad') monthGen++;
   google.script.run.withSuccessHandler(r => { busy(false); done(r); }).withFailureHandler(fail)[fn].apply(null, args);
 }
 // ---------- 月ごとのデータ（スマホの中に置いておき、日付の切り替えはGoogleに取りに行かない） ----------
 const MONTHS = {};
-const loadingMonth = {};
+const loadingMonth = {}; // 裏で読んでいる月 → 届いたら呼ぶ処理の一覧
+let monthGen = 0; // 保存などをするたびに増える。裏で読んだ月が保存より前のものなら使わない
 function setMonth(r) {
   MONTHS[r.ym] = r;
   return dayData(day);
@@ -534,18 +538,24 @@ function dayData(key) {
     people: m.people.map(p => Object.assign({}, p, { wish: m.wishes[p.nick + '|' + key] || null })),
   };
 }
-/** 隣の月を、裏で先に読んでおく（月末・月初に近いとき） */
+/** 次の月（月初は前の月も）を、裏で先に読んでおく */
 function prefetch(key) {
   const d = toDate(key);
   const near = [];
-  if (d.getDate() >= 22) near.push(new Date(d.getFullYear(), d.getMonth() + 1, 1));
+  near.push(new Date(d.getFullYear(), d.getMonth() + 1, 1));
   if (d.getDate() <= 7) near.push(new Date(d.getFullYear(), d.getMonth() - 1, 1));
   near.forEach(x => {
     const k = toKey(x), ym = k.slice(0, 7);
     if (MONTHS[ym] || loadingMonth[ym]) return;
-    loadingMonth[ym] = true;
-    google.script.run.withSuccessHandler(r => { MONTHS[r.ym] = r; loadingMonth[ym] = false; })
-      .withFailureHandler(() => { loadingMonth[ym] = false; }).apiLoad(TOKEN, k);
+    loadingMonth[ym] = [];
+    const gen = monthGen;
+    const end = r => {
+      const wait = loadingMonth[ym];
+      loadingMonth[ym] = null;
+      if (r && gen === monthGen && !MONTHS[r.ym]) MONTHS[r.ym] = r;
+      wait.forEach(f => f());
+    };
+    google.script.run.withSuccessHandler(end).withFailureHandler(() => end(null)).apiLoad(TOKEN, k);
   });
 }
 function load(key, fresh) {
@@ -559,6 +569,11 @@ function load(key, fresh) {
     return;
   }
   renderHeader();
+  if (loadingMonth[ym] && !fresh) { // 裏で読んでいる途中の月なら、それが届くのを待つ
+    busy(true);
+    loadingMonth[ym].push(() => { busy(false); if (day === key) load(key); });
+    return;
+  }
   call('apiLoad', [TOKEN, key], r => { data = setMonth(r); renderHeader(); renderList(); prefetch(key); });
 }
 
@@ -1494,6 +1509,7 @@ function save() {
   closeSheet('editor');
   renderList();
   toast('保存しています…');
+  monthGen++;
   google.script.run.withSuccessHandler(r => {
     if (r.copied) Object.keys(MONTHS).forEach(k => { if (k !== r.ym) delete MONTHS[k]; }); // 月をまたいで枠を作ったときは、ほかの月を読み直す
     MONTHS[r.ym] = r;
