@@ -700,10 +700,9 @@ function renderAdd() {
 }
 function renderAdList() {
   const q = document.getElementById('adSearch').value.trim().toLowerCase();
-  const todayKey = toKey(new Date());
-  // 常駐はいつも出す。その日（期間）だけの現場は、終わっていないものだけ。検索したときは全部から
+  // 一覧に残した現場は、期間が終わっても出す（残さない現場は、作ったときに「消した現場」に入っている）
   const found = s => (s.code + ' ' + s.name).toLowerCase().indexOf(q) >= 0;
-  const hit = s => !s.deleted && (q ? found(s) : (!s.day || (s.dayEnd || s.day) >= todayKey));
+  const hit = s => !s.deleted && (!q || found(s));
   let h = '';
   primeOrder().forEach(p => {
     const list = data.sites.filter(s => groupOf(s) === p && hit(s));
@@ -1126,7 +1125,7 @@ function openSites() {
   document.getElementById('sitesheet').classList.add('open');
 }
 function renderSites() {
-  const live = data.sites.filter(s => !s.deleted && (!s.day || (s.dayEnd || s.day) >= toKey(new Date())));
+  const live = data.sites.filter(s => !s.deleted); // 一覧に残した現場は、期間が終わっても出す
   const gone = data.sites.filter(s => s.deleted);
   const row = (s, btn) => '<div class="site-row" style="flex-wrap:wrap"><span class="who"><div class="name"><span class="cell" style="' + cellStyle(s) + '">' + esc(s.code) + '</span></div><div class="sub">' +
     esc((s.guard ? '身辺・' : '') + (s.name !== s.code ? s.name + '　' : '') + s.kind + (s.start ? '　' + s.start + '〜' + s.end : '') + (s.day ? '　' + md(s.day) + (s.dayEnd ? '〜' + md(s.dayEnd) : '') : '')) + '</div></span>' +
