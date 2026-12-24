@@ -184,6 +184,7 @@
   #dlgYes { background: var(--blue); color: #fff; }
   #dlgYes.danger { background: var(--red); }
   #toast { position: fixed; left: 50%; bottom: 96px; transform: translateX(-50%); background: #2A2A36; border: 1px solid var(--line); color: #fff; padding: 12px 18px; border-radius: 12px; font-size: 15px; z-index: 30; display: none; max-width: 90%; white-space: pre-line; }
+  #sync { position: fixed; left: 50%; bottom: 96px; transform: translateX(-50%); z-index: 25; display: none; pointer-events: none; background: var(--gray-bg); border: 1px solid var(--line); color: var(--ink); padding: 6px 14px; border-radius: 999px; font-size: 13px; white-space: nowrap; }
   #loading { position: fixed; inset: 0; z-index: 40; background: rgba(0,0,0,.6); display: none; place-items: center; font-weight: 700; color: var(--blue); }
 </style>
 </head>
@@ -399,6 +400,7 @@
   <div class="dlg-btns"><button id="dlgNo">やめる</button><button id="dlgYes">OK</button></div></div></div>
 
 <div id="toast"></div>
+<div id="sync"></div>
 <div id="loading">読み込み中…</div>
 
 <script>
@@ -419,6 +421,7 @@
       return function () {
         var args = Array.prototype.slice.call(arguments);
         var fail = function (msg) {
+          if (/使えなく/.test(msg)) { try { localStorage.removeItem('keibi_shift'); } catch (e) {} return stop(msg); } // リンクを止められたら、置いておいた内容も消す
           if (!loaded && /期限|正しく/.test(msg)) return stop(msg); // 最初から開けないときは、画面に大きく出す
           if (f) f(new Error(msg));
         };
@@ -516,11 +519,38 @@ function call(fn, args, done) {
 }
 // ---------- 月ごとのデータ（スマホの中に置いておき、日付の切り替えはGoogleに取りに行かない） ----------
 const MONTHS = {};
-const loadingMonth = {}; // 裏で読んでいる月 → 届いたら呼ぶ処理の一覧
+const stale = {}; // 前に見た内容で、まだ最新か確かめていない月
+const loadingMonth = {}; // 読んでいる途中の月 → 届いたら呼ぶ処理の一覧
 let monthGen = 0; // 保存などをするたびに増える。裏で読んだ月が保存より前のものなら使わない
-function setMonth(r) {
+function putMonth(r) {
   MONTHS[r.ym] = r;
+  delete stale[r.ym];
+  remember();
+}
+function setMonth(r) {
+  putMonth(r);
   return dayData(day);
+}
+// ---------- 前に見た内容をスマホに置いておき、次に開いたときすぐに出す（今月と来月だけ。リンクがちがえば使わない） ----------
+const STORE = 'keibi_shift';
+let rememberTimer = 0;
+function remember() {
+  clearTimeout(rememberTimer);
+  rememberTimer = setTimeout(() => {
+    try {
+      const n = new Date(), months = {};
+      [0, 1].forEach(i => { const ym = toKey(new Date(n.getFullYear(), n.getMonth() + i, 1)).slice(0, 7); if (MONTHS[ym]) months[ym] = MONTHS[ym]; });
+      localStorage.setItem(STORE, JSON.stringify({ t: TOKEN, months: months }));
+    } catch (e) { /* 置けなくても、今までどおり読みに行くだけ */ }
+  }, 500);
+}
+function recall() {
+  try {
+    const c = JSON.parse(localStorage.getItem(STORE) || 'null');
+    if (!c) return;
+    if (c.t !== TOKEN) return localStorage.removeItem(STORE);
+    Object.keys(c.months).forEach(ym => { MONTHS[ym] = c.months[ym]; stale[ym] = true; });
+  } catch (e) { /* 読めなければ使わない */ }
 }
 function isOff(key) {
   const d = toDate(key);
@@ -538,25 +568,67 @@ function dayData(key) {
     people: m.people.map(p => Object.assign({}, p, { wish: m.wishes[p.nick + '|' + key] || null })),
   };
 }
+/** 1か月分を読みに行く（同じ月を読んでいる途中なら、それを待つ）。終わったら cb(エラーの文) を呼ぶ */
+function fetchMonth(ym, cb) {
+  if (loadingMonth[ym]) { if (cb) loadingMonth[ym].push(cb); return; }
+  const list = loadingMonth[ym] = cb ? [cb] : [];
+  const gen = monthGen;
+  const ready = readyKey;
+  readyKey = '';
+  const end = (r, err) => {
+    if (loadingMonth[ym] !== list) return; // 途中で読み直しになった分は使わない
+    loadingMonth[ym] = null;
+    if (r && gen === monthGen && (!MONTHS[ym] || stale[ym])) putMonth(r);
+    list.forEach(f => f(err));
+  };
+  google.script.run.withSuccessHandler(r => end(r, '')).withFailureHandler(e => end(null, (e && e.message) || String(e))).apiLoad(TOKEN, ym + '/01', ready);
+}
 /** 次の月（月初は前の月も）を、裏で先に読んでおく */
 function prefetch(key) {
   const d = toDate(key);
-  const near = [];
-  near.push(new Date(d.getFullYear(), d.getMonth() + 1, 1));
+  const near = [new Date(d.getFullYear(), d.getMonth() + 1, 1)];
   if (d.getDate() <= 7) near.push(new Date(d.getFullYear(), d.getMonth() - 1, 1));
   near.forEach(x => {
-    const k = toKey(x), ym = k.slice(0, 7);
-    if (MONTHS[ym] || loadingMonth[ym]) return;
-    loadingMonth[ym] = [];
-    const gen = monthGen;
-    const end = r => {
-      const wait = loadingMonth[ym];
-      loadingMonth[ym] = null;
-      if (r && gen === monthGen && !MONTHS[r.ym]) MONTHS[r.ym] = r;
-      wait.forEach(f => f());
-    };
-    google.script.run.withSuccessHandler(end).withFailureHandler(() => end(null)).apiLoad(TOKEN, k);
+    const ym = toKey(x).slice(0, 7);
+    if (!MONTHS[ym] || stale[ym]) fetchMonth(ym);
   });
+}
+/** 下の小さい表示：今見えているのが、まだ確かめていない内容のときだけ出す */
+function renderSync() {
+  const ym = day.slice(0, 7), el = document.getElementById('sync');
+  el.style.display = MONTHS[ym] && stale[ym] ? 'block' : 'none';
+  el.textContent = loadingMonth[ym] ? '最新の内容を確かめています…' : '前に見たときの内容です';
+}
+let waiting = []; // 最新の内容が届いてから行う操作
+/** 前に見た内容を出したまま、裏で最新にする */
+function refreshMonth(ym) {
+  fetchMonth(ym, err => {
+    if (!err && stale[ym]) return refreshMonth(ym); // 読んでいる間に保存があった：もう一度読む
+    if (day.slice(0, 7) !== ym) return;
+    const jobs = waiting;
+    waiting = [];
+    if (jobs.length) busy(false);
+    if (err) {
+      renderSync();
+      toast('最新の内容を確かめられませんでした。電波のよい所で「最新にする」を押してください。');
+      return;
+    }
+    data = dayData(day);
+    renderHeader();
+    renderList();
+    renderSync();
+    jobs.forEach(f => f());
+    prefetch(day);
+  });
+  renderSync();
+}
+/** 変える操作は、最新の内容が届いてから行う（古い内容で上書きしないように） */
+function whenFresh(fn) {
+  const ym = day.slice(0, 7);
+  if (!stale[ym]) return fn();
+  busy(true);
+  waiting.push(fn);
+  refreshMonth(ym);
 }
 function load(key, fresh) {
   day = key;
@@ -565,17 +637,52 @@ function load(key, fresh) {
     data = dayData(key);
     renderHeader();
     renderList();
-    prefetch(key);
+    renderSync();
+    if (stale[ym]) refreshMonth(ym); else prefetch(key);
     return;
   }
   renderHeader();
-  if (loadingMonth[ym] && !fresh) { // 裏で読んでいる途中の月なら、それが届くのを待つ
-    busy(true);
-    loadingMonth[ym].push(() => { busy(false); if (day === key) load(key); });
+  if (fresh) {
+    call('apiLoad', [TOKEN, key], r => { data = setMonth(r); renderHeader(); renderList(); renderSync(); prefetch(key); });
     return;
   }
-  call('apiLoad', [TOKEN, key], r => { data = setMonth(r); renderHeader(); renderList(); prefetch(key); });
+  busy(true);
+  fetchMonth(ym, err => {
+    busy(false);
+    if (day.slice(0, 7) !== ym) return;
+    if (err) return toast(err);
+    load(day);
+  });
 }
+let readyKey = new URLSearchParams(location.search).get('n') || ''; // 先に作っておいたデータの目印（最初の1回だけ使う）
+
+// ---------- 開いたままにして、しばらくあとに戻ってきたとき：最新の内容に読み直す（ホーム画面から使うとき） ----------
+let hiddenAt = 0, needFresh = false;
+function refreshOnReturn() {
+  if (!needFresh || !data || document.querySelector('.sheet.open, .dlg.open')) return; // 開いている画面があれば、閉じたときに読み直す
+  needFresh = false;
+  // 今の内容を出したまま、裏で読み直す
+  Object.keys(MONTHS).forEach(k => { stale[k] = true; });
+  Object.keys(loadingMonth).forEach(k => { loadingMonth[k] = null; });
+  monthGen++;
+  waiting = [];
+  busy(false);
+  load(day);
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { hiddenAt = Date.now(); return; }
+  const away = hiddenAt ? Date.now() - hiddenAt : 0;
+  if (away < 60000) return;
+  needFresh = true;
+  const editor = document.getElementById('editor');
+  if (away >= 30 * 60000 && editor.classList.contains('open')) { // 古い内容のまま保存して、ほかの人の変更を消さないように
+    editor.classList.remove('open');
+    toast('時間がたったので、最新の内容に読み直しました');
+  }
+  const now = toKey(new Date());
+  if (toKey(new Date(hiddenAt)) !== now && !document.querySelector('.sheet.open, .dlg.open')) day = now; // 日付が変わっていたら今日を開く
+  refreshOnReturn();
+});
 
 // ---------- 一覧 ----------
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
@@ -652,14 +759,15 @@ const CLIENTS = ['WMJ', 'FF Group', '臨時警備'];
 const COLORS = ['#E91E63', '#FF00FF', '#0000FF', '#0C343D', '#F08C00', '#607D8B'];
 let A = null;
 function md(key) { const p = key.split('/'); return Number(p[1]) + '/' + Number(p[2]); }
-function closeSheet(id) { document.getElementById(id).classList.remove('open'); }
+function closeSheet(id) { document.getElementById(id).classList.remove('open'); if (needFresh) setTimeout(refreshOnReturn, 0); }
 /** 画面を開く。あとから開いた画面がいちばん上に来るように、ページの最後へ移す */
 function openSheet(id) {
   const el = document.getElementById(id);
   document.body.insertBefore(el, document.getElementById('dlg'));
   el.classList.add('open');
 }
-function openAdd() {
+function openAdd() { whenFresh(startAdd); }
+function startAdd() {
   A = { step: 1, code: '', isNew: false, nw: { guard: '', code: '', full: '', prime: OWN, client: '', kind: '臨時案件', keep: false, start: '', end: '', hStart: '', hEnd: '' },
     nc: { mode: 'prime', bg: '#0000FF', fg: '#FFFFFF' },
     useStd: true, need: 1, ym: day.slice(0, 7), picked: {} };
@@ -922,8 +1030,11 @@ function sendMake(p) {
 
 // ---------- 枠の編集 ----------
 function openEditor(id) {
-  const f = data.frames.find(x => x.id === id);
-  showEditor(JSON.parse(JSON.stringify(f)));
+  whenFresh(() => {
+    const f = data.frames.find(x => x.id === id);
+    if (!f) return toast('この枠は、ほかの人が消したようです');
+    showEditor(JSON.parse(JSON.stringify(f)));
+  });
 }
 function pad(t) { if (!t) return ''; const p = t.split(':'); return ('0' + p[0]).slice(-2) + ':' + p[1]; }
 
@@ -1083,8 +1194,8 @@ function bulkMonth(n) {
 }
 /** その月のデータがスマホになければ読みに行く */
 function ensureMonth(ym, done) {
-  if (MONTHS[ym]) return done();
-  call('apiLoad', [TOKEN, ym + '/01'], r => { MONTHS[r.ym] = r; done(); });
+  if (MONTHS[ym] && !stale[ym]) return done();
+  call('apiLoad', [TOKEN, ym + '/01'], r => { putMonth(r); done(); });
 }
 function bulkDone(key) {
   const m = MONTHS[key.slice(0, 7)];
@@ -1124,7 +1235,7 @@ function bulkSave() {
   ask(bk.site + ' の枠を ' + keys.length + '日分 消しますか？\n（入っている人も外れます）', '消す', true).then(ok => {
     if (!ok) return;
     call('apiBulkDelete', [TOKEN, bk.site, keys], r => {
-      MONTHS[r.ym] = r;
+      putMonth(r);
       if (MONTHS[day.slice(0, 7)]) data = dayData(day);
       renderList();
       bk.picked = {};
@@ -1135,7 +1246,8 @@ function bulkSave() {
 }
 
 // ---------- 現場の管理（社長だけ） ----------
-function openSites() {
+function openSites() { whenFresh(startSites); }
+function startSites() {
   renderSites();
   document.getElementById('sitesheet').classList.add('open');
 }
@@ -1506,13 +1618,14 @@ function save() {
     fr.members = f.members.map(n => before.find(x => x.nick === n) || { nick: n, reported: false, own: false, start: '', end: '' });
     data = dayData(day);
   }
+  needFresh = false; // 保存の返事で、この月は最新になる
   closeSheet('editor');
   renderList();
   toast('保存しています…');
   monthGen++;
   google.script.run.withSuccessHandler(r => {
     if (r.copied) Object.keys(MONTHS).forEach(k => { if (k !== r.ym) delete MONTHS[k]; }); // 月をまたいで枠を作ったときは、ほかの月を読み直す
-    MONTHS[r.ym] = r;
+    putMonth(r);
     if (day.slice(0, 7) === r.ym) { data = dayData(day); renderList(); }
     toast((r.warn || '保存しました') + (r.copied ? '\n' + r.copied + 'の枠も作りました' : '') + notifiedText(r));
   }).withFailureHandler(e => {
@@ -1610,6 +1723,7 @@ if (FIRST) {
   renderList();
   prefetch(day);
 } else {
+  recall();
   load(day);
 }
 </script>
